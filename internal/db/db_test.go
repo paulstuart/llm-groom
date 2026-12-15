@@ -92,4 +92,26 @@ func TestStoreCRUDAndPinPreservation(t *testing.T) {
 	if err != nil || gotPlan == nil || len(gotPlan.Actions) != 1 {
 		t.Fatalf("GetPlan: %+v err=%v", gotPlan, err)
 	}
+
+	// Sync state tracking.
+	if err := store.SetSourceLastSynced(ctx, "benchlm", now, 42); err != nil {
+		t.Fatalf("SetSourceLastSynced: %v", err)
+	}
+	ts, ok, err := store.GetSourceLastSynced(ctx, "benchlm")
+	if err != nil || !ok || !ts.Equal(now) {
+		t.Fatalf("GetSourceLastSynced: ts=%v ok=%v err=%v", ts, ok, err)
+	}
+
+	// HF quant cache hit and TTL expiry.
+	if err := store.SetHFQuantCache(ctx, "key-1", `{"found":true}`, now); err != nil {
+		t.Fatalf("SetHFQuantCache: %v", err)
+	}
+	val, hit, err := store.GetHFQuantCache(ctx, "key-1", time.Hour, now.Add(30*time.Minute))
+	if err != nil || !hit || val != `{"found":true}` {
+		t.Fatalf("expected cache hit, got val=%q hit=%v err=%v", val, hit, err)
+	}
+	_, hitExpired, err := store.GetHFQuantCache(ctx, "key-1", time.Hour, now.Add(2*time.Hour))
+	if err != nil || hitExpired {
+		t.Fatalf("expected expired cache miss, got hit=%v err=%v", hitExpired, err)
+	}
 }

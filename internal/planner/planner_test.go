@@ -233,3 +233,24 @@ func TestPlannerLemonadeDedupProtectLoadedAndLifecycle(t *testing.T) {
 		t.Fatalf("expected Lemonade pull + delete actions, got %+v", planB.Actions)
 	}
 }
+
+func TestBuildProfilesNormalizesHeterogeneousScales(t *testing.T) {
+	entries := []model.RankEntry{
+		// Fractional 0..1 source -> should scale x100 (0.80 -> 80.0, 0.90 -> 90.0)
+		{Source: "frac_bench", ModelName: "Model-A-7B", CanonicalID: "model-a-7b", ScoreCoding: 0.80},
+		{Source: "frac_bench", ModelName: "Model-B-7B", CanonicalID: "model-b-7b", ScoreCoding: 0.90},
+		// High-scale Elo source (>100) -> scales proportionally to 0..100 (1000/1250*100 = 80.0, 1250/1250*100 = 100.0)
+		{Source: "elo_bench", ModelName: "Model-A-7B", CanonicalID: "model-a-7b", ScoreCoding: 1000},
+		{Source: "elo_bench", ModelName: "Model-B-7B", CanonicalID: "model-b-7b", ScoreCoding: 1250},
+	}
+
+	profiles := BuildProfiles(entries)
+	gotA := profiles["model-a-7b"].ExternalScores.Coding
+	gotB := profiles["model-b-7b"].ExternalScores.Coding
+	if gotA != 80.0 {
+		t.Errorf("model-a-7b normalized coding = %v, want 80.0", gotA)
+	}
+	if gotB != 95.0 {
+		t.Errorf("model-b-7b normalized coding = %v, want 95.0", gotB)
+	}
+}

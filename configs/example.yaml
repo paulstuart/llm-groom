@@ -33,7 +33,7 @@ sources:
     refresh_interval: "24h"
   artificial_analysis:
     enabled: false
-    url: "https://artificialanalysis.ai/api/v2/data/llms/models"
+    url: "https://artificialanalysis.ai/api/v2/language/models"
     api_key_env: "AA_API_KEY"
   livebench:
     enabled: true

@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -31,15 +33,17 @@ type LemonadeRuntime interface {
 	Delete(ctx context.Context, modelName string) error
 }
 
-// Executor applies grooming plans safely: downloads & verifies first, then soft-deletes or unregisters old models.
+// Executor applies grooming plans safely: verifies disk space, downloads & verifies first,
+// then soft-deletes (with HF-cache blob awareness) or unregisters old models.
 type Executor struct {
-	Config     *config.Config
-	Store      *db.Store
-	HTTPClient *http.Client
-	Lemonade   LemonadeRuntime // Optional; nil when lemonade-server integration is disabled
-	HFToken    string
-	Normalizer *canonical.Normalizer
-	Progress   ProgressFunc
+	Config        *config.Config
+	Store         *db.Store
+	HTTPClient    *http.Client
+	Lemonade      LemonadeRuntime // Optional; nil when lemonade-server integration is disabled
+	HFToken       string
+	Normalizer    *canonical.Normalizer
+	Progress      ProgressFunc
+	SkipDiskCheck bool
 }
 
 // ApplySummary summarizes the result of executing a GroomPlan.
@@ -52,12 +56,39 @@ type ApplySummary struct {
 	BytesFreed int64
 }
 
+var reShardFile = regexp.MustCompile(`(?i)^(.+)-(\d{4,5})-of-(\d{4,5})\.gguf$`)
+
 // Apply executes downloads/pulls first, then executes trash/delete actions only for models
 // whose replacement succeeded (or that have no replacement dependency).
 func (e *Executor) Apply(ctx context.Context, plan *model.GroomPlan) (*ApplySummary, error) {
 	if plan == nil {
 		return nil, errors.New("plan is nil")
 	}
+
+	// Pre-flight disk space check for direct disk downloads.
+	if !e.SkipDiskCheck && e.Config != nil && e.Config.Storage.DownloadDir != "" {
+		var diskNeeded int64
+		for _, act := range plan.Actions {
+			if (act.Action == model.ActionDownload || act.Action == model.ActionDownloadForEval) && act.Runtime != model.SourceLemonade {
+				if len(act.Files) > 0 {
+					for _, f := range act.Files {
+						diskNeeded += f.SizeBytes
+					}
+				} else {
+					diskNeeded += act.SizeBytes
+				}
+			}
+		}
+		if diskNeeded > 0 {
+			if avail, err := AvailableBytes(e.Config.Storage.DownloadDir); err == nil && avail > 0 {
+				if uint64(diskNeeded) > avail {
+					return nil, fmt.Errorf("insufficient disk space in %s: need %d bytes, only %d bytes available",
+						e.Config.Storage.DownloadDir, diskNeeded, avail)
+				}
+			}
+		}
+	}
+
 	summary := &ApplySummary{}
 	failedReplacements := make(map[string]bool)
 
@@ -80,7 +111,8 @@ func (e *Executor) Apply(ctx context.Context, plan *model.GroomPlan) (*ApplySumm
 			continue
 		}
 
-		if act.DownloadURL == "" || act.TargetPath == "" {
+		files := actionDownloadFiles(act)
+		if len(files) == 0 {
 			summary.Skipped++
 			e.log(ctx, plan.PlanID, string(act.Action), act.TargetPath, act.SizeBytes, "skip", "missing download_url or target_path")
 			if act.CanonicalID != "" {
@@ -89,17 +121,17 @@ func (e *Executor) Apply(ctx context.Context, plan *model.GroomPlan) (*ApplySumm
 			continue
 		}
 
-		written, err := e.downloadWithResume(ctx, act)
+		written, err := e.downloadAllFiles(ctx, files)
 		if err != nil {
 			summary.Errors++
 			failedReplacements[act.CanonicalID] = true
-			e.log(ctx, plan.PlanID, string(act.Action), act.TargetPath, written, "error", err.Error())
+			e.log(ctx, plan.PlanID, string(act.Action), files[0].TargetPath, written, "error", err.Error())
 			continue
 		}
 
 		summary.Downloaded++
 		summary.BytesAdded += written
-		e.log(ctx, plan.PlanID, string(act.Action), act.TargetPath, written, "ok", fmt.Sprintf("downloaded %s", act.QuantLevel))
+		e.log(ctx, plan.PlanID, string(act.Action), files[0].TargetPath, written, "ok", fmt.Sprintf("downloaded %s (%d file(s))", act.QuantLevel, len(files)))
 
 		if e.Store != nil {
 			now := time.Now().UTC()
@@ -107,17 +139,18 @@ func (e *Executor) Apply(ctx context.Context, plan *model.GroomPlan) (*ApplySumm
 			if norm == nil {
 				norm = canonical.New(nil)
 			}
-			meta := norm.NormalizePair(act.RepoID, act.Filename)
+			primaryPath := files[0].TargetPath
+			meta := norm.NormalizePair(act.RepoID, filepath.Base(primaryPath))
 			canonID := act.CanonicalID
 			if canonID == "" {
 				canonID = meta.CanonicalID
 			}
 			_ = e.Store.UpsertLocalModel(ctx, model.LocalModel{
-				ID:           scanner.ModelID(model.SourceDirectory, act.TargetPath),
+				ID:           scanner.ModelID(model.SourceDirectory, primaryPath),
 				SourceType:   model.SourceDirectory,
-				Path:         act.TargetPath,
+				Path:         primaryPath,
 				RepoID:       act.RepoID,
-				Filename:     filepath.Base(act.TargetPath),
+				Filename:     filepath.Base(primaryPath),
 				CanonicalID:  canonID,
 				QuantLevel:   act.QuantLevel,
 				SizeBytes:    written,
@@ -170,7 +203,12 @@ func (e *Executor) Apply(ctx context.Context, plan *model.GroomPlan) (*ApplySumm
 		if act.Action == model.ActionTrash {
 			_, err = MoveToTrash(act.TargetPath, e.Config.Storage.TrashDir)
 		} else {
-			err = os.Remove(act.TargetPath)
+			for _, p := range expandShardPaths(act.TargetPath) {
+				if rErr := os.Remove(p); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+					err = rErr
+					break
+				}
+			}
 		}
 		if err != nil {
 			summary.Errors++
@@ -193,6 +231,55 @@ func (e *Executor) Apply(ctx context.Context, plan *model.GroomPlan) (*ApplySumm
 		return summary, fmt.Errorf("plan %s completed with %d error(s)", plan.PlanID, summary.Errors)
 	}
 	return summary, nil
+}
+
+func actionDownloadFiles(act model.PlanAction) []model.PlanFile {
+	if len(act.Files) > 0 {
+		out := make([]model.PlanFile, 0, len(act.Files))
+		for _, f := range act.Files {
+			if f.DownloadURL != "" && f.TargetPath != "" {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+	if act.DownloadURL != "" && act.TargetPath != "" {
+		return []model.PlanFile{{
+			Filename:       act.Filename,
+			DownloadURL:    act.DownloadURL,
+			TargetPath:     act.TargetPath,
+			ExpectedSHA256: act.ExpectedSHA256,
+			SizeBytes:      act.SizeBytes,
+		}}
+	}
+	return nil
+}
+
+// downloadAllFiles downloads and SHA-256 verifies every file to .part before promoting all files atomically.
+func (e *Executor) downloadAllFiles(ctx context.Context, files []model.PlanFile) (int64, error) {
+	partPaths := make([]string, 0, len(files))
+	var totalWritten int64
+	for _, f := range files {
+		partPath, written, err := e.downloadPartWithResume(ctx, f)
+		totalWritten += written
+		if err != nil {
+			return totalWritten, err
+		}
+		partPaths = append(partPaths, partPath)
+	}
+
+	var finalBytes int64
+	for i, f := range files {
+		if err := os.Rename(partPaths[i], f.TargetPath); err != nil {
+			return finalBytes, fmt.Errorf("rename %s -> %s: %w", partPaths[i], f.TargetPath, err)
+		}
+		if fi, err := os.Stat(f.TargetPath); err == nil {
+			finalBytes += fi.Size()
+		} else {
+			finalBytes += f.SizeBytes
+		}
+	}
+	return finalBytes, nil
 }
 
 func (e *Executor) pullViaLemonade(ctx context.Context, _ string, act model.PlanAction) error {
@@ -236,10 +323,10 @@ func (e *Executor) pullViaLemonade(ctx context.Context, _ string, act model.Plan
 	return nil
 }
 
-func (e *Executor) downloadWithResume(ctx context.Context, act model.PlanAction) (int64, error) {
-	target := act.TargetPath
+func (e *Executor) downloadPartWithResume(ctx context.Context, f model.PlanFile) (string, int64, error) {
+	target := f.TargetPath
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return 0, fmt.Errorf("mkdir %s: %w", filepath.Dir(target), err)
+		return "", 0, fmt.Errorf("mkdir %s: %w", filepath.Dir(target), err)
 	}
 
 	partPath := target + ".part"
@@ -253,9 +340,9 @@ func (e *Executor) downloadWithResume(ctx context.Context, act model.PlanAction)
 		client = &http.Client{Timeout: 0}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, act.DownloadURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.DownloadURL, nil)
 	if err != nil {
-		return 0, err
+		return "", 0, err
 	}
 	if e.HFToken != "" {
 		req.Header.Set("Authorization", "Bearer "+e.HFToken)
@@ -266,7 +353,7 @@ func (e *Executor) downloadWithResume(ctx context.Context, act model.PlanAction)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("download %s: %w", act.DownloadURL, err)
+		return "", 0, fmt.Errorf("download %s: %w", f.DownloadURL, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -277,7 +364,7 @@ func (e *Executor) downloadWithResume(ctx context.Context, act model.PlanAction)
 	case http.StatusPartialContent:
 		outFile, err = os.OpenFile(partPath, os.O_WRONLY|os.O_APPEND, 0o644)
 		if err != nil {
-			return 0, err
+			return "", 0, err
 		}
 		if resp.ContentLength > 0 {
 			totalBytes = offset + resp.ContentLength
@@ -286,7 +373,7 @@ func (e *Executor) downloadWithResume(ctx context.Context, act model.PlanAction)
 		offset = 0
 		outFile, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
-			return 0, err
+			return "", 0, err
 		}
 		totalBytes = resp.ContentLength
 	case http.StatusRequestedRangeNotSatisfiable:
@@ -294,22 +381,22 @@ func (e *Executor) downloadWithResume(ctx context.Context, act model.PlanAction)
 			totalBytes = fi.Size()
 		}
 	default:
-		return 0, fmt.Errorf("download %s returned HTTP %d", act.DownloadURL, resp.StatusCode)
+		return "", 0, fmt.Errorf("download %s returned HTTP %d", f.DownloadURL, resp.StatusCode)
 	}
 
-	if totalBytes <= 0 && act.SizeBytes > 0 {
-		totalBytes = act.SizeBytes
+	if totalBytes <= 0 && f.SizeBytes > 0 {
+		totalBytes = f.SizeBytes
 	}
 
+	written := offset
 	if outFile != nil {
-		written := offset
 		buf := make([]byte, 256*1024)
 		for {
 			n, readErr := resp.Body.Read(buf)
 			if n > 0 {
 				if _, wErr := outFile.Write(buf[:n]); wErr != nil {
 					_ = outFile.Close()
-					return written, wErr
+					return "", written, wErr
 				}
 				written += int64(n)
 				if e.Progress != nil {
@@ -321,46 +408,40 @@ func (e *Executor) downloadWithResume(ctx context.Context, act model.PlanAction)
 			}
 			if readErr != nil {
 				_ = outFile.Close()
-				return written, readErr
+				return "", written, readErr
 			}
 		}
 		if err := outFile.Sync(); err != nil {
 			_ = outFile.Close()
-			return written, err
+			return "", written, err
 		}
 		if err := outFile.Close(); err != nil {
-			return written, err
+			return "", written, err
 		}
 	}
 
-	if act.ExpectedSHA256 != "" {
+	if f.ExpectedSHA256 != "" {
 		actual, err := fileSHA256(partPath)
 		if err != nil {
-			return 0, fmt.Errorf("hash %s: %w", partPath, err)
+			return "", written, fmt.Errorf("hash %s: %w", partPath, err)
 		}
-		if !strings.EqualFold(actual, act.ExpectedSHA256) {
+		if !strings.EqualFold(actual, f.ExpectedSHA256) {
 			_ = os.Remove(partPath)
-			return 0, fmt.Errorf("sha256 mismatch for %s: got %s, want %s", filepath.Base(target), actual, act.ExpectedSHA256)
+			return "", written, fmt.Errorf("sha256 mismatch for %s: got %s, want %s", filepath.Base(target), actual, f.ExpectedSHA256)
 		}
 	}
 
-	if err := os.Rename(partPath, target); err != nil {
-		return 0, fmt.Errorf("rename %s -> %s: %w", partPath, target, err)
-	}
-
-	fi, err := os.Stat(target)
-	if err != nil {
-		return act.SizeBytes, nil
-	}
-	return fi.Size(), nil
+	return partPath, written, nil
 }
 
-// MoveToTrash soft-deletes srcPath into trashDir, falling back to copy+remove across filesystems.
+// MoveToTrash soft-deletes srcPath (and any sibling split GGUF shards) into trashDir.
+// For Hugging Face Hub cache snapshot symlinks pointing into blobs/<sha256>, it removes the symlink
+// and moves the underlying blob into trashDir when no other snapshot references that blob.
 func MoveToTrash(srcPath, trashDir string) (string, error) {
 	if trashDir == "" {
 		return "", errors.New("trash_dir is not configured")
 	}
-	if _, err := os.Stat(srcPath); err != nil {
+	if _, err := os.Lstat(srcPath); err != nil {
 		return "", fmt.Errorf("stat %s: %w", srcPath, err)
 	}
 	if err := os.MkdirAll(trashDir, 0o755); err != nil {
@@ -368,20 +449,114 @@ func MoveToTrash(srcPath, trashDir string) (string, error) {
 	}
 
 	stamp := time.Now().UTC().Format("20060102-150405")
-	dest := filepath.Join(trashDir, fmt.Sprintf("%s_%s", stamp, filepath.Base(srcPath)))
+	paths := expandShardPaths(srcPath)
+	var lastDest string
 
-	if err := os.Rename(srcPath, dest); err != nil {
-		if err := copyFile(srcPath, dest); err != nil {
-			return "", fmt.Errorf("copy to trash %s: %w", dest, err)
+	for _, p := range paths {
+		dest, err := moveSinglePathToTrash(p, trashDir, stamp)
+		if err != nil {
+			return lastDest, err
 		}
-		if err := os.Remove(srcPath); err != nil {
-			return "", fmt.Errorf("remove original %s after copy: %w", srcPath, err)
+		if dest != "" {
+			lastDest = dest
+		}
+	}
+	return lastDest, nil
+}
+
+func moveSinglePathToTrash(srcPath, trashDir, stamp string) (string, error) {
+	lfi, err := os.Lstat(srcPath)
+	if err != nil {
+		return "", fmt.Errorf("lstat %s: %w", srcPath, err)
+	}
+
+	// HF cache blob-aware trashing for snapshot symlinks.
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		resolved, rErr := filepath.EvalSymlinks(srcPath)
+		if rErr == nil {
+			resolved = filepath.Clean(resolved)
+			blobsDir := filepath.Dir(resolved)
+			if filepath.Base(blobsDir) == "blobs" {
+				repoDir := filepath.Dir(blobsDir)
+				snapshotsDir := filepath.Join(repoDir, "snapshots")
+				if fi, sErr := os.Stat(snapshotsDir); sErr == nil && fi.IsDir() {
+					// Remove the snapshot symlink first, then check if any other snapshot references the blob.
+					if err := os.Remove(srcPath); err != nil {
+						return "", fmt.Errorf("remove hf symlink %s: %w", srcPath, err)
+					}
+					if isBlobReferencedInSnapshots(snapshotsDir, resolved) {
+						return "", nil
+					}
+					return relocateFileToTrash(resolved, filepath.Base(srcPath), trashDir, stamp)
+				}
+			}
 		}
 	}
 
+	return relocateFileToTrash(srcPath, filepath.Base(srcPath), trashDir, stamp)
+}
+
+func relocateFileToTrash(actualPath, displayName, trashDir, stamp string) (string, error) {
+	dest := filepath.Join(trashDir, fmt.Sprintf("%s_%s", stamp, displayName))
+	if err := os.Rename(actualPath, dest); err != nil {
+		if err := copyFile(actualPath, dest); err != nil {
+			return "", fmt.Errorf("copy to trash %s: %w", dest, err)
+		}
+		if err := os.Remove(actualPath); err != nil {
+			return "", fmt.Errorf("remove original %s after copy: %w", actualPath, err)
+		}
+	}
 	now := time.Now()
 	_ = os.Chtimes(dest, now, now)
 	return dest, nil
+}
+
+func isBlobReferencedInSnapshots(snapshotsDir, blobPath string) bool {
+	found := false
+	_ = filepath.WalkDir(snapshotsDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || found {
+			return nil
+		}
+		resolved, rErr := filepath.EvalSymlinks(p)
+		if rErr == nil && filepath.Clean(resolved) == blobPath {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+// expandShardPaths returns all sibling GGUF shard paths in the same directory if srcPath is a split shard.
+func expandShardPaths(srcPath string) []string {
+	base := filepath.Base(srcPath)
+	m := reShardFile.FindStringSubmatch(base)
+	if len(m) != 4 {
+		return []string{srcPath}
+	}
+	prefix := strings.ToLower(m[1])
+	total := m[3]
+	dir := filepath.Dir(srcPath)
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return []string{srcPath}
+	}
+
+	var matched []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		em := reShardFile.FindStringSubmatch(entry.Name())
+		if len(em) == 4 && strings.ToLower(em[1]) == prefix && em[3] == total {
+			matched = append(matched, filepath.Join(dir, entry.Name()))
+		}
+	}
+	if len(matched) == 0 {
+		return []string{srcPath}
+	}
+	return matched
 }
 
 // PurgeResult summarizes files permanently deleted from trash_dir.

@@ -156,7 +156,7 @@ func Default() *Config {
 			},
 			ArtificialAnalysis: APISourceConfig{
 				Enabled:   false,
-				URL:       "https://artificialanalysis.ai/api/v2/data/llms/models",
+				URL:       "https://artificialanalysis.ai/api/v2/language/models",
 				APIKeyEnv: "AA_API_KEY",
 			},
 			LiveBench: HTTPSourceConfig{

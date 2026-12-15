@@ -3,6 +3,8 @@ package ingest
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
@@ -106,5 +108,40 @@ func TestLocalBenchIngestorLongAndWide(t *testing.T) {
 	}
 	if entries[0].CanonicalID != "qwen2.5-coder-32b" || entries[0].ScoreCoding != 92.0 || entries[0].ScoreReasoning != 82.0 {
 		t.Errorf("unexpected local entry: %+v", entries[0])
+	}
+}
+
+func TestArtificialAnalysisPagination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "test-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Query().Get("page") == "2" {
+			_, _ = w.Write([]byte(`{
+				"pagination": {"page": 2, "total_pages": 2, "has_more": false},
+				"data": [{"name": "Qwen3-32B", "open_weights": true, "evaluations": {"artificial_analysis_intelligence_index": 72.0, "artificial_analysis_coding_index": 76.0}}]
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"pagination": {"page": 1, "total_pages": 2, "has_more": true},
+			"data": [{"name": "Llama-3.3-70B-Instruct", "open_weights": true, "evaluations": {"artificial_analysis_intelligence_index": 68.0, "artificial_analysis_coding_index": 70.0}}]
+		}`))
+	}))
+	defer srv.Close()
+
+	ing := &ArtificialAnalysisIngestor{
+		URL:        srv.URL + "/api/v2/language/models",
+		APIKey:     "test-key",
+		HTTPClient: srv.Client(),
+		Normalizer: canonical.New(nil),
+	}
+	entries, err := ing.Fetch(context.Background())
+	if err != nil {
+		t.Fatalf("Fetch: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 entries across 2 pages, got %d", len(entries))
 	}
 }

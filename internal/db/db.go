@@ -107,6 +107,16 @@ var migrations = []string{
 		executed_at     DATETIME NOT NULL
 	);`,
 	`CREATE INDEX IF NOT EXISTS idx_execution_log_plan ON execution_log(plan_id);`,
+	`CREATE TABLE IF NOT EXISTS source_sync_state (
+		source          TEXT PRIMARY KEY,
+		last_synced_at  DATETIME NOT NULL,
+		entry_count     INTEGER NOT NULL
+	);`,
+	`CREATE TABLE IF NOT EXISTS hf_quant_cache (
+		cache_key       TEXT PRIMARY KEY,
+		payload_json    TEXT NOT NULL,
+		fetched_at      DATETIME NOT NULL
+	);`,
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -470,6 +480,67 @@ func (s *Store) ListExecutionLogs(ctx context.Context, planID string) ([]model.E
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// GetSourceLastSynced returns the timestamp of the last successful sync for a ranking source.
+func (s *Store) GetSourceLastSynced(ctx context.Context, source string) (time.Time, bool, error) {
+	var raw string
+	err := s.sqlDB.QueryRowContext(ctx, `SELECT last_synced_at FROM source_sync_state WHERE source = ?`, source).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	t, err := parseTime(raw)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return t, true, nil
+}
+
+// SetSourceLastSynced records a successful sync timestamp and entry count for a ranking source.
+func (s *Store) SetSourceLastSynced(ctx context.Context, source string, syncedAt time.Time, entryCount int) error {
+	_, err := s.sqlDB.ExecContext(ctx, `
+		INSERT INTO source_sync_state (source, last_synced_at, entry_count)
+		VALUES (?, ?, ?)
+		ON CONFLICT(source) DO UPDATE SET
+			last_synced_at = excluded.last_synced_at,
+			entry_count = excluded.entry_count
+	`, source, syncedAt.UTC().Format(time.RFC3339), entryCount)
+	return err
+}
+
+// GetHFQuantCache retrieves a cached HF quant resolution JSON payload if it is newer than maxAge.
+func (s *Store) GetHFQuantCache(ctx context.Context, key string, maxAge time.Duration, now time.Time) (string, bool, error) {
+	var payload, fetchedRaw string
+	err := s.sqlDB.QueryRowContext(ctx, `SELECT payload_json, fetched_at FROM hf_quant_cache WHERE cache_key = ?`, key).Scan(&payload, &fetchedRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	fetchedAt, err := parseTime(fetchedRaw)
+	if err != nil {
+		return "", false, nil
+	}
+	if maxAge > 0 && now.Sub(fetchedAt) > maxAge {
+		return "", false, nil
+	}
+	return payload, true, nil
+}
+
+// SetHFQuantCache stores a cached HF quant resolution JSON payload.
+func (s *Store) SetHFQuantCache(ctx context.Context, key, payloadJSON string, fetchedAt time.Time) error {
+	_, err := s.sqlDB.ExecContext(ctx, `
+		INSERT INTO hf_quant_cache (cache_key, payload_json, fetched_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(cache_key) DO UPDATE SET
+			payload_json = excluded.payload_json,
+			fetched_at = excluded.fetched_at
+	`, key, payloadJSON, fetchedAt.UTC().Format(time.RFC3339))
+	return err
 }
 
 func boolToInt(b bool) int {

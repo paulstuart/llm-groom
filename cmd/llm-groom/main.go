@@ -174,7 +174,8 @@ func newScanCmd(env *appEnv) *cobra.Command {
 }
 
 func newSyncCmd(env *appEnv) *cobra.Command {
-	return &cobra.Command{
+	var force bool
+	cmd := &cobra.Command{
 		Use:   "sync",
 		Short: "Fetch latest rankings from configured leaderboards and local eval DB",
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -184,61 +185,96 @@ func newSyncCmd(env *appEnv) *cobra.Command {
 			defer env.close()
 
 			ctx := cmd.Context()
-			var ingestors []ingest.Ingestor
+			type scheduledSource struct {
+				ing             ingest.Ingestor
+				refreshInterval time.Duration
+			}
+			parseRefresh := func(raw string) time.Duration {
+				if raw == "" {
+					return 0
+				}
+				d, err := time.ParseDuration(raw)
+				if err != nil {
+					return 0
+				}
+				return d
+			}
+
+			var sources []scheduledSource
 			if env.cfg.Sources.BenchLM.Enabled {
-				ingestors = append(ingestors, &ingest.BenchLMIngestor{
-					URL:        env.cfg.Sources.BenchLM.URL,
-					Normalizer: env.norm,
+				sources = append(sources, scheduledSource{
+					ing:             &ingest.BenchLMIngestor{URL: env.cfg.Sources.BenchLM.URL, Normalizer: env.norm},
+					refreshInterval: parseRefresh(env.cfg.Sources.BenchLM.RefreshInterval),
 				})
 			}
 			if env.cfg.Sources.LiveBench.Enabled {
-				ingestors = append(ingestors, &ingest.LiveBenchIngestor{
-					URL:        env.cfg.Sources.LiveBench.URL,
-					Normalizer: env.norm,
+				sources = append(sources, scheduledSource{
+					ing:             &ingest.LiveBenchIngestor{URL: env.cfg.Sources.LiveBench.URL, Normalizer: env.norm},
+					refreshInterval: parseRefresh(env.cfg.Sources.LiveBench.RefreshInterval),
 				})
 			}
 			if env.cfg.Sources.ArtificialAnalysis.Enabled {
-				ingestors = append(ingestors, &ingest.ArtificialAnalysisIngestor{
-					URL:        env.cfg.Sources.ArtificialAnalysis.URL,
-					APIKeyEnv:  env.cfg.Sources.ArtificialAnalysis.APIKeyEnv,
-					Normalizer: env.norm,
+				sources = append(sources, scheduledSource{
+					ing: &ingest.ArtificialAnalysisIngestor{
+						URL:        env.cfg.Sources.ArtificialAnalysis.URL,
+						APIKeyEnv:  env.cfg.Sources.ArtificialAnalysis.APIKeyEnv,
+						Normalizer: env.norm,
+					},
 				})
 			}
 			if env.cfg.Sources.LocalEvalDB.Enabled {
-				ingestors = append(ingestors, &ingest.LocalBenchIngestor{
-					DBPath:     env.cfg.Sources.LocalEvalDB.Path,
-					Normalizer: env.norm,
+				sources = append(sources, scheduledSource{
+					ing: &ingest.LocalBenchIngestor{
+						DBPath:     env.cfg.Sources.LocalEvalDB.Path,
+						Normalizer: env.norm,
+					},
 				})
 			}
 
-			if len(ingestors) == 0 {
+			if len(sources) == 0 {
 				fmt.Fprintln(cmd.OutOrStdout(), "no ranking sources enabled in config")
 				return nil
 			}
 
+			now := time.Now().UTC()
 			var totalEntries int
-			var errCount int
-			for _, ing := range ingestors {
-				entries, err := ing.Fetch(ctx)
+			var errCount, attempted int
+			for _, src := range sources {
+				name := src.ing.Name()
+				if !force && src.refreshInterval > 0 {
+					if lastSync, ok, err := env.store.GetSourceLastSynced(ctx, name); err == nil && ok {
+						age := now.Sub(lastSync)
+						if age < src.refreshInterval {
+							fmt.Fprintf(cmd.OutOrStdout(), "skipped %-11s: fresh (synced %s ago; pass --force to refresh)\n", name, age.Truncate(time.Minute))
+							continue
+						}
+					}
+				}
+
+				attempted++
+				entries, err := src.ing.Fetch(ctx)
 				if err != nil {
 					errCount++
-					fmt.Fprintf(cmd.ErrOrStderr(), "warn: source %-12s failed: %v\n", ing.Name(), err)
+					fmt.Fprintf(cmd.ErrOrStderr(), "warn: source %-12s failed: %v\n", name, err)
 					continue
 				}
 				if err := env.store.UpsertRankEntries(ctx, entries); err != nil {
-					return fmt.Errorf("store %s entries: %w", ing.Name(), err)
+					return fmt.Errorf("store %s entries: %w", name, err)
 				}
+				_ = env.store.SetSourceLastSynced(ctx, name, now, len(entries))
 				totalEntries += len(entries)
-				fmt.Fprintf(cmd.OutOrStdout(), "synced %-12s: %d rank entries\n", ing.Name(), len(entries))
+				fmt.Fprintf(cmd.OutOrStdout(), "synced %-12s: %d rank entries\n", name, len(entries))
 			}
 
-			if errCount == len(ingestors) {
+			if attempted > 0 && errCount == attempted {
 				return fmt.Errorf("all %d ranking source(s) failed", errCount)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "total synced       : %d entries\n", totalEntries)
 			return nil
 		},
 	}
+	cmd.Flags().BoolVarP(&force, "force", "f", false, "Ignore refresh_interval and fetch all enabled sources")
+	return cmd
 }
 
 func newStatusCmd(env *appEnv) *cobra.Command {
@@ -340,6 +376,7 @@ func newStatusCmd(env *appEnv) *cobra.Command {
 func newPlanCmd(env *appEnv) *cobra.Command {
 	var asJSON bool
 	var offline bool
+	var noCache bool
 	cmd := &cobra.Command{
 		Use:   "plan",
 		Short: "Generate a dry-run grooming plan showing downloads, upgrades, evictions, and disk delta",
@@ -361,7 +398,16 @@ func newPlanCmd(env *appEnv) *cobra.Command {
 
 			var resolver planner.QuantResolver
 			if !offline {
-				resolver = hfclient.New(env.norm)
+				client := hfclient.New(env.norm)
+				if noCache {
+					resolver = client
+				} else {
+					resolver = &hfclient.CachingResolver{
+						Inner: client,
+						Store: env.store,
+						TTL:   24 * time.Hour,
+					}
+				}
 			}
 
 			pl := &planner.Planner{
@@ -390,6 +436,7 @@ func newPlanCmd(env *appEnv) *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Emit machine-readable plan JSON")
 	cmd.Flags().BoolVar(&offline, "offline", false, "Skip Hugging Face Hub quant resolution")
+	cmd.Flags().BoolVar(&noCache, "no-cache", false, "Bypass SQLite HF Hub quant cache")
 	return cmd
 }
 

@@ -6,14 +6,17 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/paulstuart/llm-groom/internal/canonical"
 	"github.com/paulstuart/llm-groom/internal/model"
 )
 
-// ArtificialAnalysisIngestor fetches model quality indices from the Artificial Analysis API.
+// ArtificialAnalysisIngestor fetches model quality indices from the Artificial Analysis v2 API,
+// following paginated responses across pages.
 type ArtificialAnalysisIngestor struct {
 	URL        string
 	APIKeyEnv  string
@@ -25,6 +28,12 @@ type ArtificialAnalysisIngestor struct {
 func (a *ArtificialAnalysisIngestor) Name() string { return "artificial" }
 
 type aaResponse struct {
+	Pagination *struct {
+		Page       int  `json:"page"`
+		PageSize   int  `json:"page_size"`
+		TotalPages int  `json:"total_pages"`
+		HasMore    bool `json:"has_more"`
+	} `json:"pagination,omitempty"`
 	Data []aaModel `json:"data"`
 }
 
@@ -43,6 +52,8 @@ type aaModel struct {
 	} `json:"evaluations"`
 }
 
+const maxAAPages = 50
+
 func (a *ArtificialAnalysisIngestor) Fetch(ctx context.Context) ([]model.RankEntry, error) {
 	if a.URL == "" {
 		return nil, fmt.Errorf("artificial_analysis url is empty")
@@ -59,30 +70,57 @@ func (a *ArtificialAnalysisIngestor) Fetch(ctx context.Context) ([]model.RankEnt
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("x-api-key", apiKey)
-	req.Header.Set("Accept", "application/json")
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch artificial analysis: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
+	var allEntries []model.RankEntry
+	for page := 1; page <= maxAAPages; page++ {
+		pageURL, err := withPageParam(a.URL, page)
+		if err != nil {
+			return nil, err
+		}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("artificial analysis HTTP %d", resp.StatusCode)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("x-api-key", apiKey)
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("fetch artificial analysis page %d: %w", page, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, fmt.Errorf("artificial analysis HTTP %d", resp.StatusCode)
+		}
+
+		entries, hasMore, err := a.parsePage(body)
+		if err != nil {
+			return nil, err
+		}
+		allEntries = append(allEntries, entries...)
+		if !hasMore {
+			break
+		}
 	}
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	return a.Parse(body)
+
+	return dedupByCanonical(allEntries), nil
 }
 
+// Parse decodes a single Artificial Analysis JSON payload into RankEntries.
 func (a *ArtificialAnalysisIngestor) Parse(data []byte) ([]model.RankEntry, error) {
+	entries, _, err := a.parsePage(data)
+	if err != nil {
+		return nil, err
+	}
+	return dedupByCanonical(entries), nil
+}
+
+func (a *ArtificialAnalysisIngestor) parsePage(data []byte) ([]model.RankEntry, bool, error) {
 	norm := a.Normalizer
 	if norm == nil {
 		norm = canonical.New(nil)
@@ -90,7 +128,7 @@ func (a *ArtificialAnalysisIngestor) Parse(data []byte) ([]model.RankEntry, erro
 
 	var payload aaResponse
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, fmt.Errorf("decode artificial analysis json: %w", err)
+		return nil, false, fmt.Errorf("decode artificial analysis json: %w", err)
 	}
 
 	now := time.Now().UTC()
@@ -128,5 +166,21 @@ func (a *ArtificialAnalysisIngestor) Parse(data []byte) ([]model.RankEntry, erro
 			FetchedAt:      now,
 		})
 	}
-	return dedupByCanonical(out), nil
+
+	hasMore := payload.Pagination != nil && payload.Pagination.HasMore
+	return out, hasMore, nil
+}
+
+func withPageParam(rawURL string, page int) (string, error) {
+	if page <= 1 {
+		return rawURL, nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	q.Set("page", strconv.Itoa(page))
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }

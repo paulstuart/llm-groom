@@ -76,6 +76,15 @@ type RankEntry struct {
 	FetchedAt      time.Time `json:"fetched_at"`
 }
 
+// PlanFile describes an individual file within a single-file or multi-shard download action.
+type PlanFile struct {
+	Filename       string `json:"filename"`
+	DownloadURL    string `json:"download_url"`
+	TargetPath     string `json:"target_path"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	SizeBytes      int64  `json:"size_bytes"`
+}
+
 // PlanAction is a single proposed change in a GroomPlan.
 type PlanAction struct {
 	SlotName       string     `json:"slot_name"`
@@ -90,6 +99,7 @@ type PlanAction struct {
 	DownloadURL    string     `json:"download_url,omitempty"`
 	TargetPath     string     `json:"target_path,omitempty"`
 	ExpectedSHA256 string     `json:"expected_sha256,omitempty"`
+	Files          []PlanFile `json:"files,omitempty"` // Populated for multi-shard GGUF downloads
 	QuantLevel     string     `json:"quant_level,omitempty"`
 	SizeBytes      int64      `json:"size_bytes"`
 	Score          float64    `json:"score,omitempty"`

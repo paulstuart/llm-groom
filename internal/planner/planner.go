@@ -71,7 +71,52 @@ type Planner struct {
 }
 
 // BuildProfiles aggregates rank entries by canonical_id across sources.
+// Heterogeneous source scales are normalized into 0..100:
+//   - Fractional sources (max <= 1.0) are scaled x100 (e.g. 0.85 -> 85.0).
+//   - High-scale sources (max > 100.0, e.g. Elo indices) are scaled proportionally to 0..100.
+//   - Standard 0..100 leaderboards keep their exact values so min_score_delta remains intuitive.
 func BuildProfiles(entries []model.RankEntry) map[string]*ModelProfile {
+	// Measure max value per (source, metric) to detect non-0..100 scales.
+	type sourceStats struct {
+		maxVal [5]float64
+	}
+	statsBySource := make(map[string]*sourceStats)
+	for _, e := range entries {
+		if e.CanonicalID == "" {
+			continue
+		}
+		st, ok := statsBySource[e.Source]
+		if !ok {
+			st = &sourceStats{}
+			statsBySource[e.Source] = st
+		}
+		vals := [5]float64{e.ScoreOverall, e.ScoreCoding, e.ScoreReasoning, e.ScoreMath, e.ScoreInstruct}
+		for i, v := range vals {
+			if v > st.maxVal[i] {
+				st.maxVal[i] = v
+			}
+		}
+	}
+
+	normalizeScore := func(source string, metricIdx int, v float64) float64 {
+		if v <= 0 {
+			return 0
+		}
+		st := statsBySource[source]
+		if st == nil {
+			return v
+		}
+		mx := st.maxVal[metricIdx]
+		switch {
+		case mx > 0 && mx <= 1.0:
+			return v * 100.0
+		case mx > 100.0:
+			return (v / mx) * 100.0
+		default:
+			return v
+		}
+	}
+
 	type accum struct {
 		profile   *ModelProfile
 		extCounts [5]int
@@ -117,19 +162,26 @@ func BuildProfiles(entries []model.RankEntry) map[string]*ModelProfile {
 			p.ContextLength = e.ContextLength
 		}
 
+		vals := [5]float64{
+			normalizeScore(e.Source, 0, e.ScoreOverall),
+			normalizeScore(e.Source, 1, e.ScoreCoding),
+			normalizeScore(e.Source, 2, e.ScoreReasoning),
+			normalizeScore(e.Source, 3, e.ScoreMath),
+			normalizeScore(e.Source, 4, e.ScoreInstruct),
+		}
+
 		if e.Source == "local" {
 			p.HasLocalEval = true
 			p.LocalScores = ScoreSet{
-				Overall:   e.ScoreOverall,
-				Coding:    e.ScoreCoding,
-				Reasoning: e.ScoreReasoning,
-				Math:      e.ScoreMath,
-				Instruct:  e.ScoreInstruct,
+				Overall:   vals[0],
+				Coding:    vals[1],
+				Reasoning: vals[2],
+				Math:      vals[3],
+				Instruct:  vals[4],
 			}
 			continue
 		}
 
-		vals := [5]float64{e.ScoreOverall, e.ScoreCoding, e.ScoreReasoning, e.ScoreMath, e.ScoreInstruct}
 		for i, v := range vals {
 			if v > 0 {
 				a.extSums[i] += v
@@ -613,6 +665,18 @@ func (pl *Planner) Generate(ctx context.Context, locals []model.LocalModel, rank
 				pa.ExpectedSHA256 = resolved.SHA256
 				pa.QuantLevel = resolved.QuantLevel
 				pa.SizeBytes = resolved.SizeBytes
+				if len(resolved.Files) > 1 {
+					pa.Files = make([]model.PlanFile, 0, len(resolved.Files))
+					for _, rf := range resolved.Files {
+						pa.Files = append(pa.Files, model.PlanFile{
+							Filename:       rf.Filename,
+							DownloadURL:    rf.DownloadURL,
+							TargetPath:     filepath.Join(pl.Config.Storage.DownloadDir, rf.Filename),
+							ExpectedSHA256: rf.SHA256,
+							SizeBytes:      rf.SizeBytes,
+						})
+					}
+				}
 				if lemonadeManaged {
 					pa.Runtime = model.SourceLemonade
 					pa.RuntimeModelID = lemonade.UserModelName(cand.profile.CanonicalID, resolved.QuantLevel)
