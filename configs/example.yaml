@@ -1,0 +1,86 @@
+storage:
+  db_path: "~/.local/share/llm-groom/state.db"
+  download_dir: "/mnt/models/gguf"
+  hf_cache_dir: "~/.cache/huggingface/hub"
+  extra_dirs: []
+  trash_dir: "/mnt/models/.trash"         # Soft-delete target before permanent rm
+  trash_retention_days: 7
+  aliases_path: "~/.config/llm-groom/aliases.yaml"
+
+# Optional Lemonade Server (lemond) integration. Never a hard dependency:
+# - enabled: false                          -> standalone disk / HF cache grooming
+# - enabled: true, manage_lifecycle: false  -> extra_models_dir workflow (disk downloads + trash_dir,
+#                                              protects loaded models & unloads before trashing)
+# - enabled: true, manage_lifecycle: true   -> pulls/registers via /api/v1/pull (user_models.json)
+#                                              and deletes via /api/v1/unload + /api/v1/delete
+lemonade:
+  enabled: false
+  base_url: "http://localhost:13305"
+  manage_lifecycle: false
+  protect_loaded: true
+  default_recipe: "llamacpp"
+
+scanners:
+  hf_cache:
+    enabled: true
+  directories:
+    enabled: true
+
+sources:
+  benchlm:
+    enabled: true
+    url: "https://benchlm.ai/api/models.json"
+    refresh_interval: "24h"
+  artificial_analysis:
+    enabled: false
+    url: "https://artificialanalysis.ai/api/v2/data/llms/models"
+    api_key_env: "AA_API_KEY"
+  livebench:
+    enabled: true
+    url: "https://livebench.ai/table_latest.csv"
+  local_eval_db:
+    enabled: false
+    path: "~/projects/lemon-bench/results.db"
+
+quant_preferences:
+  trusted_uploaders:
+    - "bartowski"
+    - "unsloth"
+    - "lmstudio-community"
+    - "Qwen"
+  preferred_order:
+    - "Q6_K"
+    - "Q5_K_M"
+    - "Q4_K_M"
+    - "IQ4_XS"
+  allow_imatrix: true
+  vram_headroom_gb: 2.0                   # Reserved for KV cache & runtime overhead
+
+slots:
+  - name: "coding-dense-3090"
+    category: "coding"
+    max_disk_gb: 22.0
+    max_vram_gb: 23.0
+    architecture: "dense"                 # dense | moe | any
+    min_context: 32768
+    keep_count: 1
+    min_score_delta: 2.0
+    weights:
+      coding: 0.65
+      reasoning: 0.20
+      instruction: 0.15
+    pinned_models: []                     # Never auto-evict these canonical IDs
+
+  - name: "reasoning-moe-halo"
+    category: "reasoning"
+    max_disk_gb: 60.0
+    max_vram_gb: 96.0
+    architecture: "moe"
+    min_context: 65536
+    keep_count: 2
+    min_score_delta: 2.0
+    weights:
+      reasoning: 0.50
+      coding: 0.30
+      math: 0.20
+    pinned_models: []
